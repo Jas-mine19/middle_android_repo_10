@@ -1,7 +1,6 @@
 package ru.yandex.buggyweatherapp.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,52 +17,64 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.livedata.observeAsState
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import ru.yandex.buggyweatherapp.model.WeatherData
 import ru.yandex.buggyweatherapp.utils.WeatherIconMapper
 import ru.yandex.buggyweatherapp.viewmodel.WeatherViewModel
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WeatherScreen(viewModel: WeatherViewModel, modifier: Modifier = Modifier) {
-    
-    val context = LocalContext.current
-    
-    
-    DisposableEffect(Unit) {
-        
-        viewModel.initialize(context)
-        
-        onDispose {
-            
-        }
+fun WeatherScreen(
+    viewModel: WeatherViewModel,
+    modifier: Modifier = Modifier
+) {
+    /**
+     DisposableEffect был использован неправильно:
+     внутри не освобождались ресурсы, onDispose был пустой.
+     Для одноразовой загрузки данных подходит LaunchedEffect.
+    */
+    LaunchedEffect(Unit) {
+        viewModel.loadInitialWeather()
     }
-    
-    
+
     val weatherData by viewModel.weatherData.observeAsState()
     val isLoading by viewModel.isLoading.observeAsState(false)
     val error by viewModel.error.observeAsState()
     val cityName by viewModel.cityName.observeAsState("")
-    
-    var searchText by remember { mutableStateOf("") }
-    
+
+    /**
+     remember заменён на rememberSaveable,
+     чтобы текст поиска сохранялся при пересоздании Activity.
+    */
+    var searchText by rememberSaveable { mutableStateOf("") }
+
+    fun searchCity() {
+        /**
+         Добавлена проверка пустого запроса.
+         Раньше API-запрос отправлялся даже при пустой строке.
+        */
+        val city = searchText.trim()
+
+        if (city.isNotBlank()) {
+            viewModel.searchWeatherByCity(city)
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -76,35 +87,41 @@ fun WeatherScreen(viewModel: WeatherViewModel, modifier: Modifier = Modifier) {
             label = { Text("Search city") },
             modifier = Modifier.fillMaxWidth(),
             trailingIcon = {
-                IconButton(onClick = { 
-                    
-                    viewModel.searchWeatherByCity(searchText) 
-                }) {
-                    Icon(Icons.Default.Search, contentDescription = "Search")
+                IconButton(onClick = { searchCity() }) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Search"
+                    )
                 }
             },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { 
-                viewModel.searchWeatherByCity(searchText) 
-            })
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                imeAction = ImeAction.Search
+            ),
+            keyboardActions = KeyboardActions(
+                onSearch = { searchCity() }
+            )
         )
-        
+
         Spacer(modifier = Modifier.height(16.dp))
-        
-        
-        if (isLoading && weatherData == null) {
-            Text("Loading weather data...")
+
+        /**
+         Loading теперь отображается не только при первой загрузке,
+         но и при обновлении данных.
+        */
+        if (isLoading) {
+            CircularProgressIndicator()
+            Spacer(modifier = Modifier.height(8.dp))
         }
-        
-        
-        error?.let {
+
+        error?.let { message ->
             Text(
-                text = it,
+                text = message,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(8.dp)
             )
         }
-        
+
         weatherData?.let { weather ->
             WeatherCard(
                 weather = weather,
@@ -142,72 +159,88 @@ fun WeatherCard(
                     text = cityName.ifEmpty { weather.cityName },
                     style = MaterialTheme.typography.headlineMedium
                 )
-                
+
                 Row {
                     IconButton(onClick = onFavoriteClick) {
                         Icon(
-                            imageVector = if (weather.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            contentDescription = "Favorite"
+                            imageVector = if (weather.isFavorite) {
+                                Icons.Default.Favorite
+                            } else {
+                                Icons.Default.FavoriteBorder
+                            },
+                            /**
+                             contentDescription сделан динамическим,
+                             чтобы accessibility корректно объяснял действие.
+                            */
+                            contentDescription = if (weather.isFavorite) {
+                                "Remove from favorites"
+                            } else {
+                                "Add to favorites"
+                            }
                         )
                     }
-                    
+
                     IconButton(onClick = onRefreshClick) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
-                            contentDescription = "Refresh"
+                            contentDescription = "Refresh weather"
                         )
                     }
                 }
             }
-            
+
             Spacer(modifier = Modifier.height(8.dp))
-            
-            
+
             Text(
-                text = "Temperature: " + weather.temperature.toString() + "°C",
+                text = "Temperature: ${weather.temperature}°C",
                 style = MaterialTheme.typography.bodyLarge
             )
-            
+
             Text(
-                text = "Feels like: " + weather.feelsLike.toString() + "°C",
+                text = "Feels like: ${weather.feelsLike}°C",
                 style = MaterialTheme.typography.bodyMedium
             )
-            
+
             Text(
-                text = "Description: " + weather.description.replaceFirstChar { it.uppercase() },
+                text = "Description: ${
+                    weather.description.replaceFirstChar { it.uppercase() }
+                }",
                 style = MaterialTheme.typography.bodyMedium
             )
-            
+
             Text(
-                text = "Humidity: " + weather.humidity.toString() + "%",
+                text = "Humidity: ${weather.humidity}%",
                 style = MaterialTheme.typography.bodyMedium
             )
-            
+
             Text(
-                text = "Wind: " + weather.windSpeed.toString() + " m/s",
+                text = "Wind: ${weather.windSpeed} m/s",
                 style = MaterialTheme.typography.bodyMedium
             )
-            
+
             Spacer(modifier = Modifier.height(8.dp))
-            
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                
                 Text(
-                    text = "Sunrise: " + WeatherIconMapper.formatTimestamp(weather.sunriseTime),
+                    text = "Sunrise: ${
+                        WeatherIconMapper.formatTimestamp(weather.sunriseTime)
+                    }",
                     style = MaterialTheme.typography.bodySmall
                 )
-                
+
                 Text(
-                    text = "Sunset: " + WeatherIconMapper.formatTimestamp(weather.sunsetTime),
+                    text = "Sunset: ${
+                        WeatherIconMapper.formatTimestamp(weather.sunsetTime)
+                    }",
                     style = MaterialTheme.typography.bodySmall
                 )
             }
-            
+
             Spacer(modifier = Modifier.height(16.dp))
-            
+
             Button(
                 onClick = onRefreshClick,
                 modifier = Modifier.align(Alignment.CenterHorizontally)

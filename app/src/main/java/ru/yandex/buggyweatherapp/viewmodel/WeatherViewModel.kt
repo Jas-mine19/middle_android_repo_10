@@ -1,157 +1,178 @@
 package ru.yandex.buggyweatherapp.viewmodel
 
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.util.Log
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import ru.yandex.buggyweatherapp.WeatherApplication
 import ru.yandex.buggyweatherapp.model.Location
 import ru.yandex.buggyweatherapp.model.WeatherData
 import ru.yandex.buggyweatherapp.repository.LocationRepository
 import ru.yandex.buggyweatherapp.repository.WeatherRepository
-import ru.yandex.buggyweatherapp.utils.ImageLoader
-import java.util.Timer
-import java.util.TimerTask
 
-class WeatherViewModel : ViewModel() {
-    
-    
-    private lateinit var activityContext: Context
-    
-    
-    private val weatherRepository = WeatherRepository()
-    private val locationRepository by lazy { 
-        LocationRepository(activityContext)
-    }
-    
-    
+class WeatherViewModel(
+    private val weatherRepository: WeatherRepository,
+    private val locationRepository: LocationRepository
+) : ViewModel() {
+
+    /**
+     ViewModel больше не хранит Activity Context.
+     Хранение Context внутри ViewModel может привести к memory leak.
+     Repository должен получать applicationContext через DI.
+    */
+
     val weatherData = MutableLiveData<WeatherData>()
-    val currentLocation = MutableLiveData<Location>()
-    val isLoading = MutableLiveData<Boolean>()
-    val error = MutableLiveData<String>()
+    val currentLocation = MutableLiveData<Location?>()
+    val isLoading = MutableLiveData<Boolean>(false)
+    val error = MutableLiveData<String?>()
     val cityName = MutableLiveData<String>()
-    
-    
-    private val coroutineScope = CoroutineScope(Dispatchers.Main + Job())
-    
-    
-    private var refreshTimer: Timer? = null
-    
-    
-    fun initialize(context: Context) {
-        this.activityContext = context
+
+    private var autoRefreshJob: Job? = null
+
+    fun loadInitialWeather() {
         fetchCurrentLocationWeather()
-        
-        
         startAutoRefresh()
     }
-    
-    
+
     fun fetchCurrentLocationWeather() {
-        isLoading.value = true
-        error.value = null
-        
-        locationRepository.getCurrentLocation { location ->
-            if (location != null) {
-                currentLocation.value = location
-                
-                
-                val cityNameFromLocation = locationRepository.getCityNameFromLocation(location)
-                cityName.value = cityNameFromLocation
-                
-                getWeatherForLocation(location)
-            } else {
-                isLoading.value = false
-                error.value = "Unable to get current location"
-            }
-        }
-    }
-    
-    fun getWeatherForLocation(location: Location) {
-        isLoading.value = true
-        error.value = null
-        
-        weatherRepository.getWeatherData(location) { data, exception ->
-            
-            Handler(Looper.getMainLooper()).post {
-                isLoading.value = false
-                
-                if (data != null) {
-                    weatherData.value = data
+        viewModelScope.launch {
+            isLoading.value = true
+            error.value = null
+
+            locationRepository.getCurrentLocation { location ->
+                if (location != null) {
+                    currentLocation.value = location
+
+                    /**
+                     getCityNameFromLocation должен выполняться не на Main Thread,
+                     потому что Geocoder может быть тяжёлой операцией.
+                    */
+                    viewModelScope.launch {
+                        cityName.value =
+                            locationRepository.getCityNameFromLocation(location)
+
+                        getWeatherForLocation(location)
+                    }
                 } else {
-                    error.value = exception?.message ?: "Unknown error"
+                    isLoading.value = false
+                    error.value = "Unable to get current location"
                 }
             }
         }
     }
-    
+
+    fun getWeatherForLocation(location: Location) {
+        viewModelScope.launch {
+            isLoading.value = true
+            error.value = null
+
+            /**
+             Убран Handler(Looper.getMainLooper()).
+             viewModelScope.launch уже выполняется на Main dispatcher по умолчанию.
+            */
+            val result = weatherRepository.getWeatherData(location)
+
+            isLoading.value = false
+
+            result
+                .onSuccess { data ->
+                    weatherData.value = data
+                }
+                .onFailure { exception ->
+                    error.value = exception.message ?: "Unknown error"
+                }
+        }
+    }
+
     fun searchWeatherByCity(city: String) {
-        if (city.isBlank()) {
+        val cityQuery = city.trim()
+
+        if (cityQuery.isBlank()) {
             error.value = "City name cannot be empty"
             return
         }
-        
-        isLoading.value = true
-        error.value = null
-        
-        
-        weatherRepository.getWeatherByCity(city) { data, exception ->
-            
+
+        viewModelScope.launch {
+            isLoading.value = true
+            error.value = null
+
+            val result = weatherRepository.getWeatherByCity(cityQuery)
+
             isLoading.value = false
-            
-            if (data != null) {
-                weatherData.value = data
-                cityName.value = data.cityName
-                currentLocation.value = Location(0.0, 0.0, data.cityName)
-            } else {
-                error.value = exception?.message ?: "Unknown error"
-            }
+
+            result
+                .onSuccess { data ->
+                    weatherData.value = data
+                    cityName.value = data.cityName
+                    currentLocation.value = Location(
+                        latitude = data.latitude,
+                        longitude = data.longitude,
+                        name = data.cityName
+                    )
+                }
+                .onFailure { exception ->
+                    error.value = exception.message ?: "Unknown error"
+                }
         }
     }
-    
-    
+
     fun formatTemperature(temp: Double): String {
         return "${temp.toInt()}°C"
     }
-    
-    
-    fun loadWeatherIcon(iconCode: String) {
-        coroutineScope.launch {
-            val iconUrl = "https://openweathermap.org/img/wn/$iconCode@2x.png"
-            ImageLoader.loadImage(iconUrl)
-        }
-    }
-    
-    
+
     private fun startAutoRefresh() {
-        refreshTimer = Timer()
-        refreshTimer?.scheduleAtFixedRate(object : TimerTask() {
-            override fun run() {
+        /*
+         PR comment:
+         Защитил startAutoRefresh от повторного запуска.
+         Раньше initialize() мог создать несколько Timer одновременно.
+        */
+        if (autoRefreshJob?.isActive == true) return
+
+        /*
+         PR comment:
+         Timer заменён на coroutine Job.
+         Job автоматически связан с ViewModel lifecycle
+         и отменяется в onCleared().
+        */
+        autoRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                delay(60_000)
+
                 currentLocation.value?.let { location ->
                     getWeatherForLocation(location)
                 }
             }
-        }, 60000, 60000)
-    }
-    
-    
-    fun toggleFavorite() {
-        weatherData.value?.let {
-            it.isFavorite = !it.isFavorite
-            
-            weatherData.value = it
         }
     }
-    
-    
+
+    fun toggleFavorite() {
+        val current = weatherData.value ?: return
+
+        /*
+         PR comment:
+         Раньше объект WeatherData мутировался напрямую:
+         it.isFavorite = !it.isFavorite.
+         Лучше создавать копию, чтобы state обновлялся предсказуемо.
+        */
+        weatherData.value = current.copy(
+            isFavorite = !current.isFavorite
+        )
+    }
+
     override fun onCleared() {
+        /*
+         PR comment:
+         Теперь autoRefreshJob явно отменяется.
+         Раньше Timer продолжал работать после очистки ViewModel.
+        */
+        autoRefreshJob?.cancel()
+        locationRepository.stopLocationTracking()
         super.onCleared()
-        
+    }
+
+    fun showError(message: String) {
+        error.value = message
     }
 }

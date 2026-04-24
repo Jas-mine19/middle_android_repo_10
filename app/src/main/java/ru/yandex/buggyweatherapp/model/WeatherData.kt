@@ -20,11 +20,11 @@ data class WeatherData(
     val sunsetTime: Long,
     val timezone: Int,
     val timestamp: Long,
-    
+    val latitude: Double,
+    val longitude: Double,
     
     val rawApiData: String,
-    
-    
+
     var isFavorite: Boolean = false,
     var isSelected: Boolean = false
 )

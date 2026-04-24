@@ -71,6 +71,16 @@ class LocationTracker private constructor(
             Log.e("LocationTracker", "Error starting location tracking", e)
         }
     }
+
+    fun stopTracking() {
+        try {
+            locationManager.removeUpdates(locationListener)
+        } catch (e: SecurityException) {
+            Log.e("LocationTracker", "Permission denied while stopping location tracking", e)
+        } catch (e: Exception) {
+            Log.e("LocationTracker", "Error stopping location tracking", e)
+        }
+    }
     
     
     fun addListener(listener: (ru.yandex.buggyweatherapp.model.Location) -> Unit) {
